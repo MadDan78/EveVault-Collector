@@ -1,0 +1,97 @@
+name: Daily PLEX and CCP offers
+on:
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/plex.yml']
+permissions:
+  contents: write
+concurrency: daily-plex
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect public data
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, html, json, pathlib, re, time, urllib.request
+          now=dt.datetime.now(dt.timezone.utc)
+          today=now.date().isoformat()
+          path=pathlib.Path('feed.json')
+          data=json.loads(path.read_text()) if path.exists() else {}
+          def get(url):
+              req=urllib.request.Request(url,headers={'User-Agent':'EveVaultCollector/1.0 (+https://github.com/MadDan78/EveVault-Collector)','Accept-Language':'en'})
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(req,timeout=20) as r: return r.read().decode()
+                  except Exception:
+                      if i==2: raise
+                      time.sleep(3*(i+1))
+          days={d[0]:d for d in data.get('days',[])}
+          try:
+              rows=json.loads(get('https://esi.evetech.net/latest/markets/19000001/history/?datasource=tranquility&type_id=44992'))
+              assert isinstance(rows,list) and rows
+              for r in rows:
+                  d=r['date']
+                  if d<today and r['average']>0: days[d]=[d,r['average'],r['volume']]
+              data['market']=today
+          except Exception as e: print('Market unavailable',e)
+          data['days']=[days[k] for k in sorted(days)]
+          def clean(t):
+              t=re.sub(r'(?is)<(script|style).*?</\1>',' ',t)
+              return ' '.join(html.unescape(re.sub('<[^>]*>',' ',t)).split())
+          def parse(slug):
+              raw=get('https://www.eveonline.com/news/view/'+slug)
+              title=clean(re.search(r'(?is)<h1[^>]*>(.*?)</h1>',raw)[1])[:145]
+              body=clean(raw).split(title,1)[-1].split('Essential Posts')[0][:2400]
+              date=re.search(r'20\d\d-\d\d-\d\d',body)
+              start=date[0] if date else None
+              tags=[]
+              for tag,pattern in [('Cash PLEX',r'off (?:select |all )?plex|plex sale|save .*?on plex'),('PLEX rewards',r'\d+ free plex|plex giveaway'),('Store-wide NES',r'nes sale|store.wide'),('Extractors',r'skill extractor'),('MCT',r'\bmct\b|multiple character training'),('Omega',r'omega.*(?:in nes|new eden store|for plex)|nes.*off omega'),('Cash Omega',r'off omega.*eve store')]:
+                  if re.search(pattern,title,re.I): tags.append(tag)
+              if 'Store-wide NES' in tags:
+                  if 'skill extractor' in body.lower(): tags.append('Extractors')
+                  if 'multiple character training' in body.lower(): tags.append('MCT')
+              end=None
+              match=re.search(r'(?i)\b(?:until|through|ends?(?: on)?|from \d{1,2} to) (?:\d\d:\d\d UTC on )?(\d{1,2}) ([A-Za-z]+)',body)
+              if start and match:
+                  try:
+                      a=dt.date.fromisoformat(start)
+                      b=dt.datetime.strptime(str(a.year)+' '+match[1]+' '+match[2],'%Y %d %B').date()
+                      if b<a: b=b.replace(year=b.year+1)
+                      if 0<=(b-a).days<=90: end=b.isoformat()
+                  except ValueError: pass
+              return dict(title=title,start=start,end=end,tags=list(dict.fromkeys(tags)))
+          offers=data.get('offers',{})
+          try:
+              front=get('https://www.eveonline.com/news/t/offers')
+              links=list(dict.fromkeys(re.findall(r'/news/view/([a-z0-9-]+)',front)))
+              assert links,'No CCP links'
+              for slug in links[:32]:
+                  if slug in offers or not re.search('omega|plex|mct|extractor|nes-|store-sale|multiple-character',slug): continue
+                  try:
+                      time.sleep(1)
+                      offers[slug]=parse(slug)
+                  except Exception as e: print('Pending',slug,e)
+              if offers: data['news']=today
+          except Exception as e: print('CCP unavailable',e)
+          data['offers']=offers
+          data['checked']=today
+          print('Days',len(days),'latest',max(days,default=None),'articles',len(offers))
+          path.write_text(json.dumps(data,indent=1,sort_keys=True,allow_nan=False)+'\n')
+          if data.get('market')!=today or data.get('news')!=today: pathlib.Path('partial').touch()
+          PY
+      - name: Publish history and report incomplete sources
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add feed.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Refresh public PLEX history and offers'
+            git push
+          fi
+          test ! -f partial
