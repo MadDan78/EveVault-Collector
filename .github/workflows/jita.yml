@@ -37,6 +37,33 @@ jobs:
                   except Exception:
                       if i==3: raise
                       time.sleep(2**i)
+          import zipfile,io
+          z=zipfile.ZipFile(io.BytesIO(get('https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip')[0]))
+          def table(name):
+              with z.open(next(f for f in z.namelist() if f.endswith(name+'.jsonl'))) as stream:
+                  for line in stream: yield json.loads(line)
+          nodes={r['_key']:r for r in table('mapSolarSystems')}
+          graph=collections.defaultdict(set)
+          gates=list(table('mapStargates'))
+          print('Gate schema',gates[0])
+          for r in gates:
+              a=r['solarSystemID']; b=r['destination']['solarSystemID']
+              graph[a].add(b)
+          dist={30000142:0}; todo=collections.deque(dist)
+          while todo:
+              a=todo.popleft()
+              for b in graph[a]:
+                  if b not in dist: dist[b]=dist[a]+1; todo.append(b)
+          systems={i:[dist.get(i),v['name']['en']] for i,v in nodes.items() if v.get('regionID')==10000002}
+          print('Forge systems',len(systems),systems.get(30000144))
+          assert len(systems)>50 and systems[30000144]==[1,'Perimeter']
+          pathlib.Path('forge.json').write_text(json.dumps(systems,sort_keys=True))
+          def eligible(o):
+              if o['location_id']==60003760: return True
+              if not o['is_buy_order']: return False
+              d=dist.get(o['system_id']); r=str(o['range'])
+              return r=='region' or (d is not None and (d==0 if r=='solarsystem' else r.isdigit() and d<=int(r)))
+          remote=collections.defaultdict(list); bulk=collections.defaultdict(list)
           def page(n):
               raw,h=get(root+'markets/10000002/orders/?order_type=all&page='+str(n))
               return json.loads(raw),int(h['X-Pages'])
@@ -46,8 +73,12 @@ jobs:
           def add(rows):
               for o in rows:
                   k=o['type_id']; region.add(k)
-                  if o['location_id']!=60003760 or o['order_id'] in seen: continue
-                  seen.add(o['order_id']); station.add(k)
+                  if o['order_id'] in seen or not eligible(o): continue
+                  seen.add(o['order_id'])
+                  if o['location_id']==60003760: station.add(k)
+                  if o['is_buy_order'] and o['volume_remain']>0:
+                      if o.get('min_volume',1)>1: bulk[k].append(o['price'])
+                      elif o['location_id']!=60003760: remote[k].append(o['price'])
                   if o['volume_remain']>0 and o.get('min_volume',1)<=1 and o['price']>0:
                       book[k][0 if o['is_buy_order'] else 1].append(o['price'])
           add(first)
@@ -103,7 +134,7 @@ jobs:
               prices=[p for age,p,v in hist[k] if age<30]
               cv=round(100*statistics.pstdev(prices)/statistics.mean(prices),2) if len(prices)>1 else None
               out.append([k,names.get(k),b,s,sum(p>=b*.99 for p in bids),sum(p<=s*1.01 for p in asks),cv,*[stats(hist[k],n) for n in (7,30,90)]])
-          result=dict(version=1,time=int(now.timestamp()*1000),through=dates[0],days=len(dates),pages=pages,region=len(region),station=len(station),orders=len(seen),rows=out)
+          result=dict(version=1,rangeAware=True,extras={k:[max(remote[k],default=0),max(bulk[k],default=0)] for k in ids if remote[k] or bulk[k]},time=int(now.timestamp()*1000),through=dates[0],days=len(dates),pages=pages,region=len(region),station=len(station),orders=len(seen),rows=out)
           pathlib.Path('jita.json').write_text(json.dumps(result,separators=(',',':'),allow_nan=False)+'\n')
           print('Published candidates',len(out))
           PY
@@ -111,7 +142,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add jita.json
+          git add jita.json forge.json
           git commit -m 'Refresh Jita order book and regional trading statistics'
           git pull --rebase origin main
           git push
